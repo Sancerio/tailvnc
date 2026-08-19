@@ -63,6 +63,8 @@ final class RFBClient: @unchecked Sendable {
     private var framebuffer: RFBFrameBuffer?
     private var tightDecoder: TightDecoder?
     private var performanceMode: RFBPerformanceMode = .responsive
+    private var continuousUpdatesSupported = false
+    private var continuousUpdatesEnabled = false
     private var remoteWidth: UInt16 = 0
     private var remoteHeight: UInt16 = 0
     private var lastPointerX: UInt16 = 0
@@ -101,6 +103,8 @@ final class RFBClient: @unchecked Sendable {
         connection = nil
         framebuffer = nil
         tightDecoder = nil
+        continuousUpdatesSupported = false
+        continuousUpdatesEnabled = false
         if notify {
             publish(.disconnected)
         }
@@ -179,7 +183,15 @@ final class RFBClient: @unchecked Sendable {
             throw RFBClientError.invalidPort
         }
 
-        let connection = NWConnection(host: NWEndpoint.Host(host), port: nwPort, using: .tcp)
+        let tcpOptions = NWProtocolTCP.Options()
+        tcpOptions.noDelay = true
+        tcpOptions.enableKeepalive = true
+        let parameters = NWParameters(tls: nil, tcp: tcpOptions)
+        let connection = NWConnection(
+            host: NWEndpoint.Host(host),
+            port: nwPort,
+            using: parameters
+        )
         self.connection = connection
         try await start(connection)
         publish(.negotiating)
@@ -399,6 +411,8 @@ final class RFBClient: @unchecked Sendable {
                 throw RFBClientError.malformedMessage
             }
             _ = try await receiveExactly(length)
+        case 150:
+            try await handleEndOfContinuousUpdates()
         default:
             throw RFBClientError.unsupportedServerMessage(type)
         }
@@ -408,7 +422,15 @@ final class RFBClient: @unchecked Sendable {
         let header = try await receiveExactly(3)
         let rectangleCount = Int(try header.uint16BE(at: 1))
 
-        for _ in 0..<rectangleCount {
+        // Keep the next pull request in flight while this update is decoded. This
+        // hides one client/server turn behind JPEG/zlib work on high-latency links.
+        if !continuousUpdatesEnabled {
+            try await requestFramebufferUpdate(incremental: true)
+        }
+
+        var rectanglesRemaining = rectangleCount
+        while rectanglesRemaining > 0 {
+            rectanglesRemaining -= 1
             let rectangle = try await receiveExactly(12)
             let x = Int(try rectangle.uint16BE(at: 0))
             let y = Int(try rectangle.uint16BE(at: 2))
@@ -429,6 +451,16 @@ final class RFBClient: @unchecked Sendable {
                     width: width,
                     height: height,
                     pixels: pixels
+                )
+            case 1:
+                let source = try await receiveExactly(4)
+                try framebuffer?.applyCopyRect(
+                    sourceX: Int(try source.uint16BE(at: 0)),
+                    sourceY: Int(try source.uint16BE(at: 2)),
+                    destinationX: x,
+                    destinationY: y,
+                    width: width,
+                    height: height
                 )
             case 7:
                 guard let tightDecoder else {
@@ -455,6 +487,8 @@ final class RFBClient: @unchecked Sendable {
                 remoteWidth = UInt16(width)
                 remoteHeight = UInt16(height)
                 try framebuffer?.resize(width: width, height: height)
+            case -224:
+                rectanglesRemaining = 0
             default:
                 throw RFBClientError.unsupportedEncoding(encoding)
             }
@@ -466,7 +500,23 @@ final class RFBClient: @unchecked Sendable {
                 self?.onFrame?(image, size)
             }
         }
-        try await requestFramebufferUpdate(incremental: true)
+    }
+
+    private func handleEndOfContinuousUpdates() async throws {
+        if !continuousUpdatesSupported {
+            continuousUpdatesSupported = true
+            try await send(Self.continuousUpdatesMessage(
+                enabled: true,
+                width: remoteWidth,
+                height: remoteHeight
+            ))
+            continuousUpdatesEnabled = true
+        } else if continuousUpdatesEnabled {
+            // Some servers acknowledge the capability but decline streaming.
+            // Fall back to the pipelined pull loop without dropping the session.
+            continuousUpdatesEnabled = false
+            try await requestFramebufferUpdate(incremental: true)
+        }
     }
 
     private static func encodingsMessage(for mode: RFBPerformanceMode) -> Data {
@@ -484,6 +534,19 @@ final class RFBClient: @unchecked Sendable {
         height: UInt16
     ) -> Data {
         var message = Data([3, incremental ? 1 : 0])
+        message.appendUInt16BE(0)
+        message.appendUInt16BE(0)
+        message.appendUInt16BE(width)
+        message.appendUInt16BE(height)
+        return message
+    }
+
+    private static func continuousUpdatesMessage(
+        enabled: Bool,
+        width: UInt16,
+        height: UInt16
+    ) -> Data {
+        var message = Data([150, enabled ? 1 : 0])
         message.appendUInt16BE(0)
         message.appendUInt16BE(0)
         message.appendUInt16BE(width)

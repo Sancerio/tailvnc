@@ -108,6 +108,50 @@ struct RFBFrameBuffer {
         }
     }
 
+    mutating func applyCopyRect(
+        sourceX: Int,
+        sourceY: Int,
+        destinationX: Int,
+        destinationY: Int,
+        width rectangleWidth: Int,
+        height rectangleHeight: Int
+    ) throws {
+        guard sourceX >= 0, sourceY >= 0,
+              destinationX >= 0, destinationY >= 0,
+              rectangleWidth >= 0, rectangleHeight >= 0,
+              sourceX + rectangleWidth <= width,
+              sourceY + rectangleHeight <= height,
+              destinationX + rectangleWidth <= width,
+              destinationY + rectangleHeight <= height else {
+            throw RFBFrameBufferError.rectangleOutOfBounds
+        }
+
+        let bytesPerRow = rectangleWidth * 4
+        var copiedPixels = Data(repeating: 0, count: bytesPerRow * rectangleHeight)
+        copiedPixels.withUnsafeMutableBytes { destinationBytes in
+            rgba.withUnsafeBytes { sourceBytes in
+                guard let destination = destinationBytes.bindMemory(to: UInt8.self).baseAddress,
+                      let source = sourceBytes.bindMemory(to: UInt8.self).baseAddress else {
+                    return
+                }
+                for row in 0..<rectangleHeight {
+                    let sourceRow = source.advanced(
+                        by: ((sourceY + row) * width + sourceX) * 4
+                    )
+                    destination.advanced(by: row * bytesPerRow)
+                        .update(from: sourceRow, count: bytesPerRow)
+                }
+            }
+        }
+        try applyRGBA(
+            x: destinationX,
+            y: destinationY,
+            width: rectangleWidth,
+            height: rectangleHeight,
+            pixels: copiedPixels
+        )
+    }
+
     func makeImage() -> CGImage? {
         guard let provider = CGDataProvider(data: rgba as CFData) else {
             return nil

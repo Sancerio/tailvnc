@@ -56,8 +56,11 @@ enum RFBPerformanceMode: String, CaseIterable, Identifiable, Sendable {
     var orderedEncodings: [Int32] {
         [
             7, // Tight
+            1, // CopyRect for scrolling and window movement
             0, // Raw fallback
             -223, // DesktopSize
+            -224, // LastRect lets a server start an update before counting every rectangle
+            -313, // ContinuousUpdates; unsupported servers safely ignore it
             compressionEncoding,
             jpegQualityEncoding
         ]

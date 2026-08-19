@@ -13,7 +13,7 @@ final class RFBPerformanceModeTests: XCTestCase {
         )
         XCTAssertEqual(
             RFBPerformanceMode.responsive.orderedEncodings,
-            [7, 0, -223, -255, -30]
+            [7, 1, 0, -223, -224, -313, -255, -30]
         )
         XCTAssertEqual(RFBPerformanceMode.sharp.jpegQualityEncoding, -23)
     }

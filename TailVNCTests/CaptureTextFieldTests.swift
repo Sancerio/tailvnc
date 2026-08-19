@@ -66,4 +66,33 @@ final class CaptureTextFieldTests: XCTestCase {
         XCTAssertEqual(returnCount, 1)
         XCTAssertTrue(forwarded.isEmpty)
     }
+
+    func testAccessoryEscapeAndTabForwardControlKeys() {
+        let field = CaptureTextField()
+        var escapeCount = 0
+        var tabCount = 0
+        field.onEscape = { escapeCount += 1 }
+        field.onTab = { tabCount += 1 }
+        field.installInputBridge()
+
+        field.sendEscape()
+        field.sendTab()
+
+        XCTAssertEqual(escapeCount, 1)
+        XCTAssertEqual(tabCount, 1)
+    }
+
+    func testAccessoryArrowsForwardRemoteKeysyms() {
+        let field = CaptureTextField()
+        var keys: [UInt32] = []
+        field.onArrowKey = { keys.append($0) }
+        field.installInputBridge()
+
+        field.sendArrowLeft()
+        field.sendArrowUp()
+        field.sendArrowRight()
+        field.sendArrowDown()
+
+        XCTAssertEqual(keys, [0xff51, 0xff52, 0xff53, 0xff54])
+    }
 }

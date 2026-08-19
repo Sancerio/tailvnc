@@ -12,6 +12,7 @@ struct RemoteDesktopView: View {
     @State private var isMagnifying = false
     @State private var lastRemotePointer: (x: UInt16, y: UInt16)?
     @State private var inputFeedbackVisible = false
+    @State private var tapRipple: TapRipple?
 
     var body: some View {
         ZStack {
@@ -29,7 +30,11 @@ struct RemoteDesktopView: View {
                 isActive: keyboardActive,
                 onText: session.sendText,
                 onDelete: { session.sendKey(0xff08) },
-                onReturn: { session.sendKey(0xff0d) }
+                onReturn: { session.sendKey(0xff0d) },
+                onEscape: { session.sendKey(0xff1b) },
+                onTab: { session.sendKey(0xff09) },
+                onArrowKey: { session.sendKey($0) },
+                onDone: { keyboardActive = false }
             )
             .frame(width: 2, height: 2)
             .position(x: -4, y: -4)
@@ -50,6 +55,11 @@ struct RemoteDesktopView: View {
                     inputFeedbackVisible = false
                 }
             }
+        }
+        .onChange(of: keyboardActive) { _, isActive in
+            // Typing already has its own key row, so free the canvas by folding
+            // away the secondary controls instead of stacking them on the keyboard.
+            if isActive { controlsExpanded = false }
         }
     }
 
@@ -84,6 +94,12 @@ struct RemoteDesktopView: View {
                     .simultaneousGesture(
                         magnifyGesture(displayRect: displayRect, available: geometry.size)
                     )
+
+                if let ripple = tapRipple {
+                    TapRippleView(location: ripple.location)
+                        .id(ripple.id)
+                        .accessibilityHidden(true)
+                }
             }
             .clipped()
         }
@@ -191,15 +207,6 @@ struct RemoteDesktopView: View {
                     session.scroll(up: true)
                 }
 
-                controlButton(
-                    keyboardActive ? "Stop typing" : "Type on Mac",
-                    systemImage: keyboardActive ? "keyboard.fill" : "keyboard"
-                ) {
-                    keyboardActive.toggle()
-                }
-                .foregroundStyle(keyboardActive ? .cyan : .primary)
-                .accessibilityIdentifier("keyboardToggleButton")
-
                 controlButton("Return", systemImage: "arrow.turn.down.left") {
                     session.sendKey(0xff0d)
                 }
@@ -227,17 +234,26 @@ struct RemoteDesktopView: View {
                 .accessibilityIdentifier("disconnectButton")
             }
 
+            controlButton(
+                keyboardActive ? "Hide keyboard" : "Type on Mac",
+                systemImage: keyboardActive ? "keyboard.fill" : "keyboard"
+            ) {
+                keyboardActive.toggle()
+            }
+            .foregroundStyle(keyboardActive ? .cyan : .primary)
+            .accessibilityIdentifier("keyboardToggleButton")
+
             Button {
                 controlsExpanded.toggle()
             } label: {
-                Image(systemName: controlsExpanded ? "chevron.right" : (keyboardActive ? "keyboard.fill" : "ellipsis"))
+                Image(systemName: controlsExpanded ? "chevron.right" : "ellipsis")
                     .font(.body.weight(.semibold))
                     .frame(width: 44, height: 44)
                     .contentShape(Circle())
             }
             .buttonStyle(.plain)
-            .foregroundStyle(keyboardActive ? .cyan : .primary)
-            .accessibilityLabel(controlsExpanded ? "Hide controls" : "Show controls")
+            .foregroundStyle(.primary)
+            .accessibilityLabel(controlsExpanded ? "Hide controls" : "More controls")
             .accessibilityIdentifier("controlsToggleButton")
         }
         .padding(4)
@@ -250,15 +266,17 @@ struct RemoteDesktopView: View {
 
     private var qualityMenu: some View {
         Menu {
-            ForEach(RFBPerformanceMode.allCases) { mode in
-                Button {
-                    session.setPerformanceMode(mode)
-                } label: {
-                    Label {
-                        Text(mode.title + (mode == session.performanceMode ? " — Selected" : ""))
-                        Text(mode.detail)
-                    } icon: {
-                        Image(systemName: mode.systemImage)
+            Section("Stream quality · latency vs. detail") {
+                ForEach(RFBPerformanceMode.allCases) { mode in
+                    Button {
+                        session.setPerformanceMode(mode)
+                    } label: {
+                        Label {
+                            Text(mode.title)
+                            Text(mode.detail)
+                        } icon: {
+                            Image(systemName: mode == session.performanceMode ? "checkmark" : mode.systemImage)
+                        }
                     }
                 }
             }
@@ -319,6 +337,9 @@ struct RemoteDesktopView: View {
                     transformedRect: transformedRect,
                     remoteSize: session.remoteSize
                 ) else { return }
+                if lastRemotePointer == nil {
+                    emitTapFeedback(at: value.location)
+                }
                 lastRemotePointer = point
                 session.sendPointer(x: point.x, y: point.y, pressed: true)
             }
@@ -338,9 +359,9 @@ struct RemoteDesktopView: View {
                               ),
                               remoteSize: session.remoteSize
                           ) else { return }
+                    emitTapFeedback(at: value.location)
                     session.sendPointer(x: point.x, y: point.y, pressed: true)
                     session.sendPointer(x: point.x, y: point.y, pressed: false)
-                    refreshAfterClick()
                     return
                 }
 
@@ -351,17 +372,7 @@ struct RemoteDesktopView: View {
                 ) else { return }
                 lastRemotePointer = nil
                 session.sendPointer(x: point.x, y: point.y, pressed: false)
-                let distance = hypot(value.translation.width, value.translation.height)
-                if distance < 8 {
-                    refreshAfterClick()
-                }
             }
-    }
-
-    private func refreshAfterClick() {
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) {
-            session.refreshScreen()
-        }
     }
 
     private func magnifyGesture(displayRect: CGRect, available: CGSize) -> some Gesture {
@@ -419,6 +430,43 @@ struct RemoteDesktopView: View {
         panStartOffset = nil
         isMagnifying = false
         lastRemotePointer = nil
+    }
+
+    // Local acknowledgement of a tap so the interaction feels instant even while
+    // the framebuffer round-trip is still in flight on a slow link.
+    private func emitTapFeedback(at location: CGPoint) {
+        let ripple = TapRipple(location: location)
+        tapRipple = ripple
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
+            if tapRipple?.id == ripple.id {
+                tapRipple = nil
+            }
+        }
+    }
+}
+
+private struct TapRipple: Identifiable {
+    let id = UUID()
+    let location: CGPoint
+}
+
+private struct TapRippleView: View {
+    let location: CGPoint
+    @State private var expanded = false
+
+    var body: some View {
+        Circle()
+            .stroke(Color.cyan.opacity(0.85), lineWidth: 2)
+            .frame(width: 44, height: 44)
+            .scaleEffect(expanded ? 1.5 : 0.5)
+            .opacity(expanded ? 0 : 0.9)
+            .position(location)
+            .allowsHitTesting(false)
+            .onAppear {
+                withAnimation(.easeOut(duration: 0.45)) {
+                    expanded = true
+                }
+            }
     }
 }
 

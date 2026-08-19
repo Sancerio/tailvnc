@@ -6,6 +6,10 @@ struct KeyboardCaptureView: UIViewRepresentable {
     let onText: (String) -> Void
     let onDelete: () -> Void
     let onReturn: () -> Void
+    let onEscape: () -> Void
+    let onTab: () -> Void
+    let onArrowKey: (UInt32) -> Void
+    let onDone: () -> Void
 
     func makeUIView(context: Context) -> CaptureTextField {
         let field = CaptureTextField()
@@ -20,6 +24,10 @@ struct KeyboardCaptureView: UIViewRepresentable {
         field.onText = onText
         field.onDelete = onDelete
         field.onReturn = onReturn
+        field.onEscape = onEscape
+        field.onTab = onTab
+        field.onArrowKey = onArrowKey
+        field.onDone = onDone
         field.installInputBridge()
         return field
     }
@@ -28,6 +36,10 @@ struct KeyboardCaptureView: UIViewRepresentable {
         uiView.onText = onText
         uiView.onDelete = onDelete
         uiView.onReturn = onReturn
+        uiView.onEscape = onEscape
+        uiView.onTab = onTab
+        uiView.onArrowKey = onArrowKey
+        uiView.onDone = onDone
         DispatchQueue.main.async {
             if isActive, !uiView.isFirstResponder {
                 uiView.becomeFirstResponder()
@@ -42,6 +54,10 @@ final class CaptureTextField: UITextField {
     var onText: ((String) -> Void)?
     var onDelete: (() -> Void)?
     var onReturn: (() -> Void)?
+    var onEscape: (() -> Void)?
+    var onTab: (() -> Void)?
+    var onArrowKey: ((UInt32) -> Void)?
+    var onDone: (() -> Void)?
     private var isFlushingBufferedText = false
 
     func installInputBridge() {
@@ -52,6 +68,64 @@ final class CaptureTextField: UITextField {
             name: UITextField.textDidChangeNotification,
             object: self
         )
+        installAccessoryToolbar()
+    }
+
+    private func installAccessoryToolbar() {
+        let toolbar = UIToolbar()
+        toolbar.sizeToFit()
+        toolbar.items = [
+            UIBarButtonItem(title: "Esc", style: .plain, target: self, action: #selector(sendEscape)),
+            UIBarButtonItem(title: "Tab", style: .plain, target: self, action: #selector(sendTab)),
+            UIBarButtonItem(systemItem: .flexibleSpace),
+            arrowItem("chevron.left", label: "Left arrow", action: #selector(sendArrowLeft)),
+            arrowItem("chevron.up", label: "Up arrow", action: #selector(sendArrowUp)),
+            arrowItem("chevron.down", label: "Down arrow", action: #selector(sendArrowDown)),
+            arrowItem("chevron.right", label: "Right arrow", action: #selector(sendArrowRight)),
+            UIBarButtonItem(systemItem: .flexibleSpace),
+            UIBarButtonItem(title: "Done", style: .done, target: self, action: #selector(finishTyping))
+        ]
+        inputAccessoryView = toolbar
+    }
+
+    private func arrowItem(_ symbol: String, label: String, action: Selector) -> UIBarButtonItem {
+        let item = UIBarButtonItem(
+            image: UIImage(systemName: symbol),
+            style: .plain,
+            target: self,
+            action: action
+        )
+        item.accessibilityLabel = label
+        return item
+    }
+
+    @objc func sendEscape() {
+        onEscape?()
+    }
+
+    @objc func sendTab() {
+        onTab?()
+    }
+
+    // X11 keysyms for the arrow cluster (Left/Up/Right/Down).
+    @objc func sendArrowLeft() {
+        onArrowKey?(0xff51)
+    }
+
+    @objc func sendArrowUp() {
+        onArrowKey?(0xff52)
+    }
+
+    @objc func sendArrowRight() {
+        onArrowKey?(0xff53)
+    }
+
+    @objc func sendArrowDown() {
+        onArrowKey?(0xff54)
+    }
+
+    @objc func finishTyping() {
+        onDone?()
     }
 
     override func insertText(_ text: String) {
