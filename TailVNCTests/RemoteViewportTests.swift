@@ -36,23 +36,32 @@ final class RemoteViewportTests: XCTestCase {
             available: CGSize(width: 390, height: 844)
         )
 
-        XCTAssertEqual(offset.width, 251, accuracy: 0.001)
+        XCTAssertEqual(offset.width, 299, accuracy: 0.001)
         XCTAssertEqual(offset.height, 0, accuracy: 0.001)
     }
 
-    func testPanBoundaryRevealsRemoteEdgeInsideViewport() {
+    func testPanBoundariesRevealEveryRemoteEdgeClearOfControls() {
         let available = CGSize(width: 390, height: 844)
         let displayRect = CGRect(x: 0, y: 300, width: 390, height: 244)
-        let offset = RemoteViewport.clampedOffset(
+        let positiveOffset = RemoteViewport.clampedOffset(
             CGSize(width: 10_000, height: 10_000),
             displayRect: displayRect,
             scale: 4,
             available: available
         )
-        let transformed = RemoteViewport.transformedRect(displayRect, scale: 4, offset: offset)
+        let negativeOffset = RemoteViewport.clampedOffset(
+            CGSize(width: -10_000, height: -10_000),
+            displayRect: displayRect,
+            scale: 4,
+            available: available
+        )
+        let positive = RemoteViewport.transformedRect(displayRect, scale: 4, offset: positiveOffset)
+        let negative = RemoteViewport.transformedRect(displayRect, scale: 4, offset: negativeOffset)
 
-        XCTAssertEqual(transformed.minX, RemoteViewport.edgeRevealPadding, accuracy: 0.001)
-        XCTAssertEqual(transformed.minY, RemoteViewport.edgeRevealPadding, accuracy: 0.001)
+        XCTAssertEqual(positive.minX, RemoteViewport.edgeRevealPadding, accuracy: 0.001)
+        XCTAssertEqual(positive.minY, RemoteViewport.edgeRevealPadding, accuracy: 0.001)
+        XCTAssertEqual(negative.maxX, available.width - RemoteViewport.edgeRevealPadding, accuracy: 0.001)
+        XCTAssertEqual(negative.maxY, available.height - RemoteViewport.edgeRevealPadding, accuracy: 0.001)
     }
 
     func testLetterboxedAxisDoesNotPanUntilContentExceedsViewport() {
@@ -63,7 +72,7 @@ final class RemoteViewportTests: XCTestCase {
             available: CGSize(width: 390, height: 844)
         )
 
-        XCTAssertEqual(offset.width, 251, accuracy: 0.001)
+        XCTAssertEqual(offset.width, 299, accuracy: 0.001)
         XCTAssertEqual(offset.height, 0, accuracy: 0.001)
     }
 

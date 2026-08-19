@@ -4,6 +4,28 @@ import XCTest
 
 @MainActor
 final class CaptureTextFieldTests: XCTestCase {
+    func testKeyboardRequestMadeBeforeAttachmentActivatesAfterEnteringWindow() {
+        let window = UIWindow(frame: CGRect(x: 0, y: 0, width: 390, height: 844))
+        let controller = UIViewController()
+        let field = CaptureTextField(frame: CGRect(x: 1, y: 1, width: 2, height: 2))
+
+        field.setKeyboardActive(true)
+        controller.view.addSubview(field)
+        window.rootViewController = controller
+        window.makeKeyAndVisible()
+
+        let activated = expectation(description: "capture field becomes first responder")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            if field.isFirstResponder {
+                activated.fulfill()
+            }
+        }
+
+        wait(for: [activated], timeout: 1)
+        field.setKeyboardActive(false)
+        window.isHidden = true
+    }
+
     func testMirroringEditingChangeIsForwardedAndCleared() {
         let field = CaptureTextField()
         var forwarded: [String] = []

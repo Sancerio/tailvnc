@@ -36,8 +36,12 @@ struct RemoteDesktopView: View {
                 onArrowKey: { session.sendKey($0) },
                 onDone: { keyboardActive = false }
             )
+            // UIKit will not reliably promote an off-screen text field to first
+            // responder on a physical iPhone. Keep the capture field attached to
+            // the visible hierarchy while making it effectively invisible.
             .frame(width: 2, height: 2)
-            .position(x: -4, y: -4)
+            .opacity(0.01)
+            .allowsHitTesting(false)
             .accessibilityHidden(true)
         }
         .persistentSystemOverlays(.hidden)
@@ -473,7 +477,10 @@ private struct TapRippleView: View {
 struct RemoteViewport {
     static let minimumScale: CGFloat = 1
     static let maximumScale: CGFloat = 4
-    static let edgeRevealPadding: CGFloat = 56
+    // The compact control rail plus the iPhone safe area can occupy roughly 90
+    // points. Allow a little more overscroll so every remote edge can be moved
+    // completely clear of that chrome instead of stopping underneath it.
+    static let edgeRevealPadding: CGFloat = 104
 
     static func fittedRect(remoteSize: CGSize, in available: CGSize) -> CGRect {
         guard remoteSize.width > 0, remoteSize.height > 0 else { return .zero }

@@ -37,4 +37,16 @@ final class TailVNCUITests: XCTestCase {
         resetZoom.tap()
         XCTAssertFalse(zoomIndicator.waitForExistence(timeout: 0.5))
     }
+
+    func testKeyboardButtonOpensSoftwareKeyboardInOneTap() {
+        let app = XCUIApplication()
+        app.launchArguments = ["-ApplePersistenceIgnoreState", "YES", "-ui-testing", "-ui-testing-remote"]
+        app.launch()
+
+        let keyboardButton = app.buttons["keyboardToggleButton"]
+        XCTAssertTrue(keyboardButton.waitForExistence(timeout: 5))
+        keyboardButton.tap()
+
+        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 2))
+    }
 }

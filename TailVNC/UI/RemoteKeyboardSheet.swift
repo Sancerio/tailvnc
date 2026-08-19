@@ -29,6 +29,7 @@ struct KeyboardCaptureView: UIViewRepresentable {
         field.onArrowKey = onArrowKey
         field.onDone = onDone
         field.installInputBridge()
+        field.setKeyboardActive(isActive)
         return field
     }
 
@@ -40,13 +41,7 @@ struct KeyboardCaptureView: UIViewRepresentable {
         uiView.onTab = onTab
         uiView.onArrowKey = onArrowKey
         uiView.onDone = onDone
-        DispatchQueue.main.async {
-            if isActive, !uiView.isFirstResponder {
-                uiView.becomeFirstResponder()
-            } else if !isActive, uiView.isFirstResponder {
-                uiView.resignFirstResponder()
-            }
-        }
+        uiView.setKeyboardActive(isActive)
     }
 }
 
@@ -59,6 +54,55 @@ final class CaptureTextField: UITextField {
     var onArrowKey: ((UInt32) -> Void)?
     var onDone: (() -> Void)?
     private var isFlushingBufferedText = false
+    private var keyboardRequested = false
+    private var activationAttempt = 0
+
+    func setKeyboardActive(_ active: Bool) {
+        keyboardRequested = active
+
+        guard active else {
+            activationAttempt += 1
+            if isFirstResponder {
+                resignFirstResponder()
+            }
+            return
+        }
+
+        requestKeyboardWhenReady()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if keyboardRequested {
+            requestKeyboardWhenReady()
+        }
+    }
+
+    private func requestKeyboardWhenReady() {
+        guard keyboardRequested, !isFirstResponder else { return }
+
+        activationAttempt += 1
+        let attempt = activationAttempt
+        DispatchQueue.main.async { [weak self] in
+            guard let self,
+                  self.keyboardRequested,
+                  self.activationAttempt == attempt else { return }
+
+            guard self.window != nil else { return }
+            if !self.becomeFirstResponder() {
+                // A button action and SwiftUI's representable update can land in
+                // the same UIKit transaction. One short retry handles that race
+                // without leaving a polling loop behind.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { [weak self] in
+                    guard let self,
+                          self.keyboardRequested,
+                          !self.isFirstResponder,
+                          self.activationAttempt == attempt else { return }
+                    self.becomeFirstResponder()
+                }
+            }
+        }
+    }
 
     func installInputBridge() {
         addTarget(self, action: #selector(flushBufferedText), for: .editingChanged)
