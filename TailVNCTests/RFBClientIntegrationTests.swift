@@ -7,7 +7,7 @@ import XCTest
 
 final class RFBClientIntegrationTests: XCTestCase {
     func testNegotiatesVNCAuthenticationAndReceivesTightFrame() async throws {
-        let server = try MockRFBServer(authentication: .vnc(password: "testpass"))
+        let server = try MockRFBServer(authentication: .vnc(password: "testpass"), isApple: false)
         let port = try await server.start()
         defer { server.stop() }
 
@@ -44,7 +44,7 @@ final class RFBClientIntegrationTests: XCTestCase {
         client.disconnect()
     }
 
-    func testNegotiatesAppleAccountAuthenticationAndReceivesTightFrame() async throws {
+    func testNegotiatesAppleAccountAuthenticationAndReceivesZRLEFrameAndCursor() async throws {
         let server = try MockRFBServer(
             authentication: .apple(username: "mac-user", password: "mac-password")
         )
@@ -53,11 +53,20 @@ final class RFBClientIntegrationTests: XCTestCase {
 
         let connected = expectation(description: "connected")
         let frameReceived = expectation(description: "frame received")
+        let cursorReceived = expectation(description: "cursor received")
         let client = RFBClient()
         client.onStatus = { status in
             if case .connected = status { connected.fulfill() }
         }
-        client.onFrame = { _, _ in
+        client.onCursor = { cursor in
+            XCTAssertEqual(cursor.hotspot, CGPoint(x: 1, y: 0))
+            XCTAssertEqual(cursor.image?.width, 1)
+            cursorReceived.fulfill()
+        }
+        client.onFrame = { image, _ in
+            XCTAssertEqual(image.dataProvider?.data as Data?, Data([
+                255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255, 255, 0, 0, 255
+            ]))
             client.sendPointer(x: 1, y: 1, buttonMask: 1)
             client.sendPointer(x: 1, y: 1, buttonMask: 0)
             client.sendKey(0xff0d)
@@ -70,8 +79,23 @@ final class RFBClientIntegrationTests: XCTestCase {
             port: port,
             authentication: .macAccount(username: "mac-user", password: "mac-password")
         )
-        await fulfillment(of: [connected, frameReceived], timeout: 5)
+        await fulfillment(of: [connected, frameReceived, cursorReceived], timeout: 5)
         try await server.waitUntilComplete()
+        client.disconnect()
+    }
+
+    func testRefusedConnectionFailsQuicklyWithAdvice() async throws {
+        let failed = expectation(description: "failed")
+        let client = RFBClient()
+        client.onStatus = { status in
+            guard case .failed(let message, let retryable) = status else { return }
+            XCTAssertTrue(retryable)
+            XCTAssertTrue(message.contains("Tailscale"), message)
+            failed.fulfill()
+        }
+        // Port 1 has no listener on the loopback interface.
+        client.connect(host: "127.0.0.1", port: 1, authentication: .vncPassword("x"))
+        await fulfillment(of: [failed], timeout: 5)
         client.disconnect()
     }
 }
@@ -84,6 +108,7 @@ private enum MockAuthentication {
 private final class MockRFBServer: @unchecked Sendable {
     private let authentication: MockAuthentication
     private let applePrivateKey: SecKey?
+    private let isApple: Bool
     private let queue = DispatchQueue(label: "com.sancerio.tailvnc.tests.mock-rfb")
     private let listener: NWListener
     private var connection: NWConnection?
@@ -92,8 +117,9 @@ private final class MockRFBServer: @unchecked Sendable {
     private var completionWaiters: [CheckedContinuation<Void, Error>] = []
     private let lock = NSLock()
 
-    init(authentication: MockAuthentication) throws {
+    init(authentication: MockAuthentication, isApple: Bool = true) throws {
         self.authentication = authentication
+        self.isApple = isApple
         if case .apple = authentication {
             let attributes: [String: Any] = [
                 kSecAttrKeyType as String: kSecAttrKeyTypeRSA,
@@ -180,7 +206,7 @@ private final class MockRFBServer: @unchecked Sendable {
     }
 
     private func run(_ connection: NWConnection) async throws {
-        try await send(Data("RFB 003.889\n".utf8), over: connection)
+        try await send(Data((isApple ? "RFB 003.889\n" : "RFB 003.008\n").utf8), over: connection)
         let clientGreeting = try await receiveExactly(12, from: connection)
         switch authentication {
         case .vnc(let password):
@@ -236,19 +262,30 @@ private final class MockRFBServer: @unchecked Sendable {
         let encodings = try (0..<encodingCount).map { index in
             Int32(bitPattern: try setEncodingsBody.uint32BE(at: index * 4))
         }
-        XCTAssertEqual(encodings, RFBPerformanceMode.responsive.orderedEncodings)
+        XCTAssertEqual(encodings, RFBPerformanceMode.responsive.orderedEncodings(isAppleServer: isApple))
         let initialRequest = try await receiveExactly(10, from: connection)
         XCTAssertEqual(initialRequest.prefix(2), Data([3, 0]))
 
         var update = Data([0, 0])
-        update.appendUInt16BE(1)
-        update.appendUInt16BE(0)
-        update.appendUInt16BE(0)
-        update.appendUInt16BE(2)
-        update.appendUInt16BE(2)
-        update.appendInt32BE(7)
-        update.append(0x80)
-        update.append(contentsOf: [255, 0, 0])
+        if isApple {
+            XCTAssertEqual(setPixelFormat[4], 16)
+            update.appendUInt16BE(2)
+            for value: UInt16 in [1, 0, 1, 1] { update.appendUInt16BE(value) }
+            update.appendInt32BE(-239)
+            update.append(contentsOf: [0xff, 0x7f, 0x80])
+            for value: UInt16 in [0, 0, 2, 2] { update.appendUInt16BE(value) }
+            update.appendInt32BE(16)
+            // One solid tile of 15-bit red (0x7c00).
+            let compressed = try ZlibFixture().compress(Data([1, 0x00, 0x7c]))
+            update.appendUInt32BE(UInt32(compressed.count))
+            update.append(compressed)
+        } else {
+            XCTAssertEqual(setPixelFormat[4], 32)
+            update.appendUInt16BE(1)
+            for value: UInt16 in [0, 0, 2, 2] { update.appendUInt16BE(value) }
+            update.appendInt32BE(7)
+            update.append(contentsOf: [0x80, 255, 0, 0])
+        }
         try await send(update, over: connection)
 
         let incrementalRequest = try await receiveExactly(10, from: connection)

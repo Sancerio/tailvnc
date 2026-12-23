@@ -9,7 +9,7 @@ enum RFBPerformanceMode: String, CaseIterable, Identifiable, Sendable {
 
     var title: String {
         switch self {
-        case .responsive: return "Responsive"
+        case .responsive: return "Low data"
         case .balanced: return "Balanced"
         case .sharp: return "Sharp"
         }
@@ -17,9 +17,9 @@ enum RFBPerformanceMode: String, CaseIterable, Identifiable, Sendable {
 
     var detail: String {
         switch self {
-        case .responsive: return "Lowest latency"
-        case .balanced: return "Everyday quality"
-        case .sharp: return "Best image"
+        case .responsive: return "Fewer colors, least data"
+        case .balanced: return "Full color, best for most connections"
+        case .sharp: return "Full color, sharpest picture"
         }
     }
 
@@ -53,13 +53,25 @@ enum RFBPerformanceMode: String, CaseIterable, Identifiable, Sendable {
     var jpegQualityEncoding: Int32 { -32 + jpegQualityLevel }
     var compressionEncoding: Int32 { -256 + compressionLevel }
 
-    var orderedEncodings: [Int32] {
-        [
-            7, // Tight
-            1, // CopyRect for scrolling and window movement
-            0, // Raw fallback
+    /// Apple's server ignores the Tight quality hints, so fewer colors is the only
+    /// lever that reduces its stream.
+    func pixelFormat(isAppleServer: Bool) -> RFBPixelFormat {
+        isAppleServer && self == .responsive ? .thousands : .fullColor
+    }
+
+    /// Encodings in order of preference. macOS Screen Sharing has no Tight encoder
+    /// and falls back to raw pixels unless ZRLE or Zlib is offered.
+    func orderedEncodings(isAppleServer: Bool) -> [Int32] {
+        let pixels: [Int32] = isAppleServer
+            ? [16, 6, 1, 0] // ZRLE, Zlib, CopyRect, Raw
+            : [7, 16, 6, 1, 0] // Tight first where it exists
+        let pseudo: [Int32] = [
+            -239, // Cursor shape, drawn locally so the pointer never lags
             -223, // DesktopSize
-            -224, // LastRect lets a server start an update before counting every rectangle
+            -224 // LastRect lets a server start an update before counting every rectangle
+        ]
+        guard !isAppleServer else { return pixels + pseudo }
+        return pixels + pseudo + [
             -313, // ContinuousUpdates; unsupported servers safely ignore it
             compressionEncoding,
             jpegQualityEncoding

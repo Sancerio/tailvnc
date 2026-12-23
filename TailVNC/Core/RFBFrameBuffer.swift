@@ -153,9 +153,14 @@ struct RFBFrameBuffer {
     }
 
     func makeImage() -> CGImage? {
+        Self.makeImage(rgba: rgba, width: width, height: height, hasAlpha: false)
+    }
+
+    static func makeImage(rgba: Data, width: Int, height: Int, hasAlpha: Bool) -> CGImage? {
         guard let provider = CGDataProvider(data: rgba as CFData) else {
             return nil
         }
+        let alpha: CGImageAlphaInfo = hasAlpha ? .last : .noneSkipLast
         return CGImage(
             width: width,
             height: height,
@@ -163,7 +168,7 @@ struct RFBFrameBuffer {
             bitsPerPixel: 32,
             bytesPerRow: width * 4,
             space: CGColorSpaceCreateDeviceRGB(),
-            bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue),
+            bitmapInfo: CGBitmapInfo(rawValue: alpha.rawValue),
             provider: provider,
             decode: nil,
             shouldInterpolate: true,

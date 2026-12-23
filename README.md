@@ -14,18 +14,21 @@ TailVNC is an early MVP. It currently targets the smallest useful feature set:
 - RFB 3.8 negotiation plus Apple's `RFB 003.889` account-authentication path
 - Apple RSA/AES Mac account authentication (security type 33)
 - standard VNC challenge-response authentication as a legacy fallback
-- Tight/JPEG compressed framebuffer updates with a raw 32-bit fallback
-- live Responsive, Balanced, and Sharp stream-quality modes
-- touch pointer input, dragging, scrolling, pinch-to-zoom (up to 4×), and panning
-- immediate local input-sent feedback while the remote frame is in flight
-- software and hardware keyboard input for common keys
-- optional credential storage in the iOS Keychain
+- ZRLE and Zlib compressed updates from macOS, Tight/JPEG from servers that offer
+  it, and a raw fallback
+- two pointer modes: **trackpad** (slide to move the pointer, tap to click) and
+  **touch** (tap where you want to click)
+- right-click, drag, momentum scrolling, pinch zoom, and a one-tap zoom that
+  follows the pointer
+- a key row with sticky ⌘ ⌥ ⌃ ⇧, arrows, and function keys, plus a shortcuts menu
+- hardware keyboard shortcuts
+- a list of saved computers, with passwords kept in the iOS Keychain
+- automatic reconnection after a dropped network or a trip to another app
 - direct host, MagicDNS name, or IP address connections
 
-TailVNC defaults to Responsive mode. The three modes keep the Mac's desktop
-geometry intact and adjust the standard RFB Tight JPEG quality/compression hints
-instead of changing the Mac's real display resolution and rearranging windows.
-Servers that do not support Tight encoding automatically fall back to raw pixels.
+macOS Screen Sharing has no Tight encoder. A client that offers only Tight receives
+uncompressed pixels, so TailVNC asks Apple servers for ZRLE. The Low data mode also
+drops to 15-bit color on Macs, because Apple ignores the Tight quality hints.
 
 ## Threat model
 
@@ -87,6 +90,18 @@ push and pull request.
 To run on a physical iPhone, open `TailVNC.xcodeproj`, select your Apple
 development team for the TailVNC target, and run it on the connected device.
 
+### TestFlight
+
+Raise `CURRENT_PROJECT_VERSION` in `project.yml`, then run:
+
+```sh
+ASC_KEY_ID=… ASC_ISSUER_ID=… scripts/testflight.sh
+```
+
+It archives, signs, and uploads with an App Store Connect API key stored in
+`~/.appstoreconnect/private_keys/`. Internal testers get the build automatically.
+TestFlight builds expire after 90 days.
+
 ## Architecture
 
 - `RFBClient` owns the TCP connection and protocol state machine.
@@ -96,17 +111,17 @@ development team for the TailVNC target, and run it on the connected device.
   and CommonCrypto system frameworks.
 - `TightDecoder` handles fill, JPEG, palette, gradient, and persistent-zlib Tight
   rectangles using Apple image frameworks and the system zlib library.
+- `ZRLEDecoder` handles the compressed rectangles macOS sends.
 - `RFBFrameBuffer` applies raw and decoded rectangles and emits RGBA `CGImage`
   frames.
-- SwiftUI views provide connection setup and remote input controls.
+- `RemoteCanvasView` draws the remote screen and turns gestures into input.
+- `RemoteSessionModel` owns the session, including reconnection.
+- SwiftUI views provide the computer list and remote controls.
 - `KeychainStore` is the only persistence layer for credentials.
 
 ## Roadmap
 
-- ZRLE encoding
-- cursor pseudo-encoding
 - clipboard sync controls
-- richer hardware keyboard mapping
 - multi-display selection
 - measured adaptive quality based on observed throughput
 

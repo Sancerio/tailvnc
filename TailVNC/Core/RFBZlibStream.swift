@@ -78,4 +78,37 @@ final class RFBZlibStream: @unchecked Sendable {
         }
         return output
     }
+
+    /// Inflates everything the server flushed for one rectangle when the
+    /// decompressed size is not known in advance.
+    func decompressAvailable(_ compressed: Data, limit: Int) throws -> Data {
+        guard !compressed.isEmpty else { return Data() }
+        var output = Data()
+        var chunk = [UInt8](repeating: 0, count: 65_536)
+
+        try compressed.withUnsafeBytes { inputBytes in
+            stream.next_in = UnsafeMutablePointer<Bytef>(
+                mutating: inputBytes.bindMemory(to: Bytef.self).baseAddress
+            )
+            stream.avail_in = uInt(compressed.count)
+
+            while true {
+                let (status, produced): (Int32, Int) = chunk.withUnsafeMutableBufferPointer { buffer in
+                    stream.next_out = buffer.baseAddress
+                    stream.avail_out = uInt(buffer.count)
+                    let status = inflate(&stream, Z_SYNC_FLUSH)
+                    return (status, buffer.count - Int(stream.avail_out))
+                }
+                guard status == Z_OK || status == Z_STREAM_END || status == Z_BUF_ERROR else {
+                    throw RFBZlibError.decompressionFailed(status)
+                }
+                output.append(contentsOf: chunk[0..<produced])
+                guard output.count <= limit else { throw RFBZlibError.incompleteOutput }
+                // A partly filled chunk means zlib has nothing further to emit.
+                if status == Z_STREAM_END || produced < chunk.count { break }
+            }
+        }
+        guard stream.avail_in == 0 else { throw RFBZlibError.incompleteOutput }
+        return output
+    }
 }

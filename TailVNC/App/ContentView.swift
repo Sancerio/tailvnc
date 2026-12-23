@@ -2,6 +2,8 @@ import SwiftUI
 
 struct ContentView: View {
     @StateObject private var session: RemoteSessionModel
+    @StateObject private var store = ComputerStore()
+    @Environment(\.scenePhase) private var scenePhase
 
     init() {
         let session = RemoteSessionModel()
@@ -18,9 +20,16 @@ struct ContentView: View {
             if session.isSessionVisible {
                 RemoteDesktopView(session: session)
             } else {
-                ConnectionView(session: session)
+                ComputersView(session: session, store: store)
             }
         }
         .preferredColorScheme(.dark)
+        .onChange(of: scenePhase) { _, phase in
+            switch phase {
+            case .background: session.enterBackground()
+            case .active: session.enterForeground()
+            default: break
+            }
+        }
     }
 }

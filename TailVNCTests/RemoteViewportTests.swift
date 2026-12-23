@@ -36,7 +36,7 @@ final class RemoteViewportTests: XCTestCase {
             available: CGSize(width: 390, height: 844)
         )
 
-        XCTAssertEqual(offset.width, 299, accuracy: 0.001)
+        XCTAssertEqual(offset.width, 219, accuracy: 0.001)
         XCTAssertEqual(offset.height, 0, accuracy: 0.001)
     }
 
@@ -72,7 +72,7 @@ final class RemoteViewportTests: XCTestCase {
             available: CGSize(width: 390, height: 844)
         )
 
-        XCTAssertEqual(offset.width, 299, accuracy: 0.001)
+        XCTAssertEqual(offset.width, 219, accuracy: 0.001)
         XCTAssertEqual(offset.height, 0, accuracy: 0.001)
     }
 
@@ -83,8 +83,7 @@ final class RemoteViewportTests: XCTestCase {
             remoteSize: CGSize(width: 1_000, height: 500)
         )
 
-        XCTAssertEqual(point?.x, 500)
-        XCTAssertEqual(point?.y, 250)
+        XCTAssertEqual(point, CGPoint(x: 500, y: 250))
     }
 
     func testAnchorOffsetKeepsPinchFocalPointStable() {
@@ -98,5 +97,33 @@ final class RemoteViewportTests: XCTestCase {
 
         XCTAssertEqual(offset.width, 100, accuracy: 0.001)
         XCTAssertEqual(offset.height, 100, accuracy: 0.001)
+    }
+
+    func testFillScaleCoversTheCanvas() {
+        XCTAssertEqual(
+            RemoteViewport.fillScale(
+                fitted: CGSize(width: 390, height: 244),
+                available: CGSize(width: 390, height: 732)
+            ),
+            3,
+            accuracy: 0.001
+        )
+    }
+
+    func testMaximumScaleReachesTwoPointsPerPixelOnLargeDisplays() {
+        XCTAssertEqual(RemoteViewport.maximumScale(fittedWidth: 390, remoteWidth: 3_900), 20, accuracy: 0.001)
+        XCTAssertEqual(RemoteViewport.maximumScale(fittedWidth: 390, remoteWidth: 390), 4, accuracy: 0.001)
+    }
+
+    func testRevealMovesPictureOnlyWhenPointerNearsAnEdge() {
+        let available = CGSize(width: 390, height: 700)
+        XCTAssertEqual(
+            RemoteViewport.offsetRevealing(CGPoint(x: 195, y: 350), offset: .zero, available: available, margin: 48),
+            .zero
+        )
+        XCTAssertEqual(
+            RemoteViewport.offsetRevealing(CGPoint(x: 400, y: 20), offset: .zero, available: available, margin: 48),
+            CGSize(width: -58, height: 28)
+        )
     }
 }

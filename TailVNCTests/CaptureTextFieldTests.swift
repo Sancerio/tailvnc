@@ -89,32 +89,38 @@ final class CaptureTextFieldTests: XCTestCase {
         XCTAssertTrue(forwarded.isEmpty)
     }
 
-    func testAccessoryEscapeAndTabForwardControlKeys() {
-        let field = CaptureTextField()
-        var escapeCount = 0
-        var tabCount = 0
-        field.onEscape = { escapeCount += 1 }
-        field.onTab = { tabCount += 1 }
-        field.installInputBridge()
-
-        field.sendEscape()
-        field.sendTab()
-
-        XCTAssertEqual(escapeCount, 1)
-        XCTAssertEqual(tabCount, 1)
+    func testDeleteRepeatsWhileFieldIsEmpty() {
+        XCTAssertTrue(CaptureTextField().hasText)
     }
 
-    func testAccessoryArrowsForwardRemoteKeysyms() {
-        let field = CaptureTextField()
-        var keys: [UInt32] = []
-        field.onArrowKey = { keys.append($0) }
-        field.installInputBridge()
+    func testHardwareShortcutsKeepTheirModifiers() throws {
+        let copy = try XCTUnwrap(HardwareKey.translate(code: .keyboardC, flags: .command, characters: "c"))
+        XCTAssertEqual(copy.0, [.command])
+        XCTAssertEqual(copy.1, 0x63)
 
-        field.sendArrowLeft()
-        field.sendArrowUp()
-        field.sendArrowRight()
-        field.sendArrowDown()
+        let select = try XCTUnwrap(
+            HardwareKey.translate(code: .keyboardLeftArrow, flags: [.shift, .alternate], characters: "")
+        )
+        XCTAssertEqual(select.0, [.option, .shift])
+        XCTAssertEqual(select.1, 0xff51)
 
-        XCTAssertEqual(keys, [0xff51, 0xff52, 0xff53, 0xff54])
+        XCTAssertNil(HardwareKey.translate(code: .keyboardA, flags: .shift, characters: "A"))
+        XCTAssertNil(HardwareKey.translate(code: .keyboardE, flags: .alternate, characters: "e"))
+        XCTAssertEqual(HardwareKey.translate(code: .keyboardF5, flags: [], characters: "")?.1, 0xffc2)
+    }
+
+    func testStickyModifierAppliesOnceThenLocks() {
+        var modifiers = StickyModifiers()
+        modifiers.tap(.command)
+        XCTAssertEqual(modifiers.active, [.command])
+        modifiers.consume()
+        XCTAssertEqual(modifiers.active, [])
+
+        modifiers.tap(.shift)
+        modifiers.tap(.shift)
+        modifiers.consume()
+        XCTAssertEqual(modifiers[.shift], .locked)
+        modifiers.tap(.shift)
+        XCTAssertEqual(modifiers.active, [])
     }
 }

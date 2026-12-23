@@ -9,13 +9,15 @@ enum RFBConnectionStatus: Equatable {
     case authenticating
     case connected(name: String, width: Int, height: Int)
     case disconnected
-    case failed(String)
+    case failed(String, retryable: Bool)
 }
 
 enum RFBClientError: LocalizedError {
     case invalidHost
     case invalidPort
     case connectionFailed(String)
+    case unreachable
+    case timedOut
     case unexpectedEndOfStream
     case invalidProtocolVersion(String)
     case serverRejected(String)
@@ -33,6 +35,10 @@ enum RFBClientError: LocalizedError {
             return "Enter a TCP port between 1 and 65535."
         case .connectionFailed(let message):
             return "Connection failed: \(message)"
+        case .unreachable:
+            return "Can’t reach this computer. Check that Tailscale is connected on both devices, and that Screen Sharing is on."
+        case .timedOut:
+            return "The computer didn’t answer. Check that it’s awake and that Tailscale is connected on both devices."
         case .unexpectedEndOfStream:
             return "The VNC server closed the connection."
         case .invalidProtocolVersion(let value):
@@ -40,9 +46,9 @@ enum RFBClientError: LocalizedError {
         case .serverRejected(let reason):
             return "The VNC server rejected the connection: \(reason)"
         case .authenticationUnavailable(let method, let types):
-            return "The server does not offer \(method) authentication (types: \(types))."
+            return "This computer doesn’t offer \(method) sign-in (types: \(types)). Try the other sign-in method."
         case .authenticationFailed(let reason):
-            return "VNC authentication failed: \(reason)"
+            return "The computer didn’t accept this sign-in (\(reason))."
         case .unsupportedServerMessage(let type):
             return "The server sent unsupported message type \(type)."
         case .unsupportedEncoding(let encoding):
@@ -51,24 +57,45 @@ enum RFBClientError: LocalizedError {
             return "The VNC server sent a malformed protocol message."
         }
     }
+
+    /// Whether trying again with the same details could reasonably succeed.
+    var isRetryable: Bool {
+        switch self {
+        case .connectionFailed, .unreachable, .timedOut, .unexpectedEndOfStream:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+struct RemoteCursor {
+    /// Nil when the remote computer has hidden its pointer.
+    let image: CGImage?
+    let hotspot: CGPoint
+    let size: CGSize
 }
 
 final class RFBClient: @unchecked Sendable {
     var onStatus: ((RFBConnectionStatus) -> Void)?
     var onFrame: ((CGImage, CGSize) -> Void)?
+    var onCursor: ((RemoteCursor) -> Void)?
 
     private let networkQueue = DispatchQueue(label: "com.sancerio.tailvnc.rfb")
     private var connection: NWConnection?
     private var sessionTask: Task<Void, Never>?
     private var framebuffer: RFBFrameBuffer?
     private var tightDecoder: TightDecoder?
+    private var zrleDecoder: ZRLEDecoder?
+    private var zlibStream: RFBZlibStream?
+    private var isAppleServer = false
+    private var pixelFormat: RFBPixelFormat = .fullColor
+    private var handshakeTimedOut = false
     private var performanceMode: RFBPerformanceMode = .responsive
     private var continuousUpdatesSupported = false
     private var continuousUpdatesEnabled = false
     private var remoteWidth: UInt16 = 0
     private var remoteHeight: UInt16 = 0
-    private var lastPointerX: UInt16 = 0
-    private var lastPointerY: UInt16 = 0
 
     func connect(
         host: String,
@@ -86,7 +113,12 @@ final class RFBClient: @unchecked Sendable {
             } catch is CancellationError {
                 self.publish(.disconnected)
             } catch {
-                self.publish(.failed(error.localizedDescription))
+                guard !Task.isCancelled else { return }
+                let reported = self.handshakeTimedOut ? RFBClientError.timedOut : error
+                self.publish(.failed(
+                    reported.localizedDescription,
+                    retryable: (reported as? RFBClientError)?.isRetryable ?? false
+                ))
                 self.connection?.cancel()
             }
         }
@@ -103,6 +135,8 @@ final class RFBClient: @unchecked Sendable {
         connection = nil
         framebuffer = nil
         tightDecoder = nil
+        zrleDecoder = nil
+        zlibStream = nil
         continuousUpdatesSupported = false
         continuousUpdatesEnabled = false
         if notify {
@@ -111,19 +145,20 @@ final class RFBClient: @unchecked Sendable {
     }
 
     func sendPointer(x: UInt16, y: UInt16, buttonMask: UInt8) {
-        lastPointerX = x
-        lastPointerY = y
         var message = Data([5, buttonMask])
         message.appendUInt16BE(x)
         message.appendUInt16BE(y)
         enqueueInputMessage(message)
     }
 
-    func sendScroll(up: Bool, steps: Int = 2) {
-        let mask: UInt8 = up ? 8 : 16
-        for _ in 0..<max(1, steps) {
-            sendPointer(x: lastPointerX, y: lastPointerY, buttonMask: mask)
-            sendPointer(x: lastPointerX, y: lastPointerY, buttonMask: 0)
+    /// Presses and releases wheel buttons at a position. Positive `vertical`
+    /// scrolls towards the top, positive `horizontal` towards the left.
+    func sendScroll(vertical: Int, horizontal: Int, x: UInt16, y: UInt16) {
+        for (steps, positive, negative) in [(vertical, UInt8(8), UInt8(16)), (horizontal, 32, 64)] {
+            for _ in 0..<abs(steps) {
+                sendPointer(x: x, y: y, buttonMask: steps > 0 ? positive : negative)
+                sendPointer(x: x, y: y, buttonMask: 0)
+            }
         }
     }
 
@@ -139,7 +174,7 @@ final class RFBClient: @unchecked Sendable {
         }
     }
 
-    private func sendKeyEvent(_ keysym: UInt32, isDown: Bool) {
+    func sendKeyEvent(_ keysym: UInt32, isDown: Bool) {
         var message = Data([4, isDown ? 1 : 0, 0, 0])
         message.appendUInt32BE(keysym)
         enqueueInputMessage(message)
@@ -155,17 +190,23 @@ final class RFBClient: @unchecked Sendable {
         enqueueInputMessage(message)
     }
 
-    func setPerformanceMode(_ mode: RFBPerformanceMode) {
+    /// Returns false when the change needs a new connection. Updates already in
+    /// flight use the old pixel format and cannot be told apart from new ones.
+    func setPerformanceMode(_ mode: RFBPerformanceMode) -> Bool {
+        guard remoteWidth > 0, remoteHeight > 0 else {
+            return false
+        }
+        guard mode.pixelFormat(isAppleServer: isAppleServer) == pixelFormat else { return false }
         performanceMode = mode
-        guard remoteWidth > 0, remoteHeight > 0 else { return }
 
-        var messages = Self.encodingsMessage(for: mode)
+        var messages = encodingsMessage()
         messages.append(Self.framebufferRequest(
             incremental: false,
             width: remoteWidth,
             height: remoteHeight
         ))
         enqueueInputMessage(messages)
+        return true
     }
 
     private func enqueueInputMessage(_ message: Data) {
@@ -185,7 +226,11 @@ final class RFBClient: @unchecked Sendable {
 
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.noDelay = true
+        // Notice a dropped network in seconds, so the session can reconnect.
         tcpOptions.enableKeepalive = true
+        tcpOptions.keepaliveIdle = 10
+        tcpOptions.keepaliveInterval = 5
+        tcpOptions.keepaliveCount = 3
         let parameters = NWParameters(tls: nil, tcp: tcpOptions)
         let connection = NWConnection(
             host: NWEndpoint.Host(host),
@@ -195,13 +240,19 @@ final class RFBClient: @unchecked Sendable {
         self.connection = connection
         try await start(connection)
         publish(.negotiating)
+        let handshakeDeadline = DispatchWorkItem { [weak self, weak connection] in
+            self?.handshakeTimedOut = true
+            connection?.cancel()
+        }
+        networkQueue.asyncAfter(deadline: .now() + 20, execute: handshakeDeadline)
+        defer { handshakeDeadline.cancel() }
 
         let greetingData = try await receiveExactly(12)
         guard let greeting = String(data: greetingData, encoding: .ascii),
               greeting.hasPrefix("RFB ") else {
             throw RFBClientError.invalidProtocolVersion(String(decoding: greetingData, as: UTF8.self))
         }
-        let isAppleServer = greeting == "RFB 003.889\n"
+        isAppleServer = greeting == "RFB 003.889\n"
         let useAppleAccount: Bool
         if case .macAccount = authentication {
             useAppleAccount = isAppleServer
@@ -257,10 +308,12 @@ final class RFBClient: @unchecked Sendable {
 
         remoteWidth = UInt16(width)
         remoteHeight = UInt16(height)
-        lastPointerX = UInt16(width / 2)
-        lastPointerY = UInt16(height / 2)
         framebuffer = try RFBFrameBuffer(width: width, height: height)
         tightDecoder = try TightDecoder()
+        zrleDecoder = try ZRLEDecoder()
+        zlibStream = try RFBZlibStream()
+        pixelFormat = performanceMode.pixelFormat(isAppleServer: isAppleServer)
+        handshakeDeadline.cancel()
 
         try await sendPixelFormat()
         try await sendEncodings()
@@ -307,6 +360,12 @@ final class RFBClient: @unchecked Sendable {
                 case .failed(let error):
                     guard gate.claim() else { return }
                     continuation.resume(throwing: RFBClientError.connectionFailed(error.localizedDescription))
+                case .waiting(let error):
+                    // Refused means the computer is up but nothing is listening.
+                    // Other waits may resolve once the tunnel comes up.
+                    guard case .posix(.ECONNREFUSED) = error, gate.claim() else { return }
+                    connection.cancel()
+                    continuation.resume(throwing: RFBClientError.unreachable)
                 case .cancelled:
                     guard gate.claim() else { return }
                     continuation.resume(throwing: CancellationError())
@@ -315,6 +374,11 @@ final class RFBClient: @unchecked Sendable {
                 }
             }
             connection.start(queue: networkQueue)
+            networkQueue.asyncAfter(deadline: .now() + 15) {
+                guard gate.claim() else { return }
+                connection.cancel()
+                continuation.resume(throwing: RFBClientError.unreachable)
+            }
         }
     }
 
@@ -374,17 +438,11 @@ final class RFBClient: @unchecked Sendable {
     }
 
     private func sendPixelFormat() async throws {
-        var message = Data([0, 0, 0, 0])
-        message.append(contentsOf: [32, 24, 0, 1])
-        message.appendUInt16BE(255)
-        message.appendUInt16BE(255)
-        message.appendUInt16BE(255)
-        message.append(contentsOf: [16, 8, 0, 0, 0, 0])
-        try await send(message)
+        try await send(pixelFormat.setPixelFormatMessage)
     }
 
     private func sendEncodings() async throws {
-        try await send(Self.encodingsMessage(for: performanceMode))
+        try await send(encodingsMessage())
     }
 
     private func requestFramebufferUpdate(incremental: Bool) async throws {
@@ -428,6 +486,7 @@ final class RFBClient: @unchecked Sendable {
             try await requestFramebufferUpdate(incremental: true)
         }
 
+        var changedPixels = false
         var rectanglesRemaining = rectangleCount
         while rectanglesRemaining > 0 {
             rectanglesRemaining -= 1
@@ -438,19 +497,20 @@ final class RFBClient: @unchecked Sendable {
             let height = Int(try rectangle.uint16BE(at: 6))
             let encoding = Int32(bitPattern: try rectangle.uint32BE(at: 8))
 
+            if encoding != -239, encoding != -224 { changedPixels = true }
             switch encoding {
             case 0:
-                let byteCount = width * height * 4
+                let byteCount = width * height * pixelFormat.bytesPerPixel
                 guard byteCount >= 0, byteCount <= 1_073_741_824 else {
                     throw RFBClientError.malformedMessage
                 }
                 let pixels = try await receiveExactly(byteCount)
-                try framebuffer?.applyRawBGRA(
+                try framebuffer?.applyRGBA(
                     x: x,
                     y: y,
                     width: width,
                     height: height,
-                    pixels: pixels
+                    pixels: try pixelFormat.rgbaData(from: pixels, count: width * height)
                 )
             case 1:
                 let source = try await receiveExactly(4)
@@ -483,6 +543,11 @@ final class RFBClient: @unchecked Sendable {
                     height: height,
                     pixels: pixels
                 )
+            case 6, 16:
+                let pixels = try await receiveZlibRectangle(encoding: encoding, width: width, height: height)
+                try framebuffer?.applyRGBA(x: x, y: y, width: width, height: height, pixels: pixels)
+            case -239:
+                try await receiveCursor(hotspotX: x, hotspotY: y, width: width, height: height)
             case -223:
                 remoteWidth = UInt16(width)
                 remoteHeight = UInt16(height)
@@ -494,11 +559,59 @@ final class RFBClient: @unchecked Sendable {
             }
         }
 
-        if let framebuffer, let image = framebuffer.makeImage() {
+        if changedPixels, let framebuffer, let image = framebuffer.makeImage() {
             let size = CGSize(width: framebuffer.width, height: framebuffer.height)
             DispatchQueue.main.async { [weak self] in
                 self?.onFrame?(image, size)
             }
+        }
+    }
+
+    private func receiveZlibRectangle(encoding: Int32, width: Int, height: Int) async throws -> Data {
+        // Check the size before decoding: the server chooses it, and it sets how
+        // much memory the decoder is allowed to use.
+        guard let framebuffer, width <= framebuffer.width, height <= framebuffer.height else {
+            throw RFBClientError.malformedMessage
+        }
+        let length = Int(try await receiveExactly(4).uint32BE(at: 0))
+        guard length <= 268_435_456 else { throw RFBClientError.malformedMessage }
+        let compressed = try await receiveExactly(length)
+        guard let zrleDecoder, let zlibStream else { throw CancellationError() }
+        if encoding == 16 {
+            return try zrleDecoder.decode(compressed, width: width, height: height, format: pixelFormat)
+        }
+        let pixels = try zlibStream.decompress(
+            compressed,
+            expectedSize: width * height * pixelFormat.bytesPerPixel
+        )
+        return try pixelFormat.rgbaData(from: pixels, count: width * height)
+    }
+
+    private func receiveCursor(hotspotX: Int, hotspotY: Int, width: Int, height: Int) async throws {
+        guard width <= 1_024, height <= 1_024 else { throw RFBClientError.malformedMessage }
+        let pixels = try await receiveExactly(width * height * pixelFormat.bytesPerPixel)
+        let maskStride = (width + 7) / 8
+        let mask = try await receiveExactly(maskStride * height)
+
+        var image: CGImage?
+        if width > 0, height > 0 {
+            var rgba = try pixelFormat.rgbaData(from: pixels, count: width * height)
+            for row in 0..<height {
+                for column in 0..<width
+                where mask[row * maskStride + column / 8] & (0x80 >> UInt8(column % 8)) == 0 {
+                    let offset = (row * width + column) * 4
+                    rgba.replaceSubrange(offset..<(offset + 4), with: [0, 0, 0, 0])
+                }
+            }
+            image = RFBFrameBuffer.makeImage(rgba: rgba, width: width, height: height, hasAlpha: true)
+        }
+        let cursor = RemoteCursor(
+            image: image,
+            hotspot: CGPoint(x: hotspotX, y: hotspotY),
+            size: CGSize(width: width, height: height)
+        )
+        DispatchQueue.main.async { [weak self] in
+            self?.onCursor?(cursor)
         }
     }
 
@@ -519,10 +632,11 @@ final class RFBClient: @unchecked Sendable {
         }
     }
 
-    private static func encodingsMessage(for mode: RFBPerformanceMode) -> Data {
+    private func encodingsMessage() -> Data {
+        let encodings = performanceMode.orderedEncodings(isAppleServer: isAppleServer)
         var message = Data([2, 0])
-        message.appendUInt16BE(UInt16(mode.orderedEncodings.count))
-        for encoding in mode.orderedEncodings {
+        message.appendUInt16BE(UInt16(encodings.count))
+        for encoding in encodings {
             message.appendInt32BE(encoding)
         }
         return message
