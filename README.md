@@ -99,7 +99,7 @@ ASC_KEY_ID=… ASC_ISSUER_ID=… scripts/testflight.sh
 ```
 
 It archives, signs, and uploads with an App Store Connect API key stored in
-`~/.appstoreconnect/private_keys/`. Internal testers get the build automatically.
+`~/.appstoreconnect/private_keys/`. The comments in the script list what else it needs. Internal testers get the build automatically.
 TestFlight builds expire after 90 days.
 
 ## Architecture
